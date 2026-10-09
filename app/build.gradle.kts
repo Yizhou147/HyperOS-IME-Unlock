@@ -12,10 +12,10 @@ android {
         applicationId = "com.xposed.miuiime"
         minSdk = 28
         targetSdk = 34
-        versionName = "1.1"
+        versionName = "1.2"
         // versionCode 不从 1 重新开始：本模块此前以 1.17(15) 对外发布，
         // 降到 1 会让已安装用户无法覆盖升级（Android 拒绝降级安装）。
-        versionCode = 17
+        versionCode = 18
         // -Pdiag=true 构建带文件诊断的调试版（logcat 被系统关闭时的取证通道）
         buildConfigField("boolean", "DIAG", (project.findProperty("diag") ?: "false").toString())
     }

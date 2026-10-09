@@ -37,6 +37,10 @@ import java.util.WeakHashMap
 
 private const val TAG = "miuiime"
 
+/** 在输入法子树里找"自留导航栏 padding"容器的层数上限与尾部真空判定容差 */
+private const val NAV_PADDING_MAX_DEPTH = 6
+private const val NAV_PADDING_TOLERANCE = 2
+
 class MainHook : IXposedHookLoadPackage {
     private val miuiImeList: List<String> = listOf(
         "com.iflytek.inputmethod.miui",
@@ -49,6 +53,8 @@ class MainHook : IXposedHookLoadPackage {
     private val originalImeContentBottomPaddings = WeakHashMap<View, Int>()
     private val originalFullscreenAreaHeights = WeakHashMap<ViewGroup, IntArray>()
     private val adjustedImeContentViews = WeakHashMap<ViewGroup, WeakReference<View>>()
+    private val adjustedNavPaddingViews = WeakHashMap<ViewGroup, WeakReference<View>>()
+    private val originalNavPaddingBottoms = WeakHashMap<View, Int>()
     private val miuiBottomFrameViews = WeakHashMap<
         ViewGroup,
         Triple<WeakReference<ViewGroup>, WeakReference<View>, WeakReference<View>>
@@ -543,10 +549,12 @@ class MainHook : IXposedHookLoadPackage {
 
         if (!bottomAreaActive) {
             restoreMiuiBottomFrame(inputFrame, fullscreenArea)
+            restoreNavigationPadding(inputFrame)
             return
         }
         if (contentView == null) {
             restoreMiuiBottomFrame(inputFrame, fullscreenArea)
+            restoreNavigationPadding(inputFrame)
             return
         }
         val adjustedContentReference = adjustedImeContentViews[inputFrame]
@@ -567,9 +575,11 @@ class MainHook : IXposedHookLoadPackage {
             contentView.paddingBottom != navigationInset && !isAlreadyAdjusted
         ) {
             if (isCurrentContentAdjusted) restoreMiuiBottomFrame(inputFrame, fullscreenArea)
+            stripRedundantNavigationPadding(inputFrame, navigationInset)
             return
         }
 
+        restoreNavigationPadding(inputFrame)
         originalImeContentBottomPaddings.putIfAbsent(contentView, contentView.paddingBottom)
         if (!isAlreadyAdjusted) {
             Diag.dumpLine("adjust: ${contentView.javaClass.name.substringAfterLast('.')}.paddingBottom " +
@@ -631,6 +641,71 @@ class MainHook : IXposedHookLoadPackage {
         if (params.height == height[2]) {
             params.height = height[0]
             fullscreenArea.layoutParams = params
+        }
+    }
+
+    /**
+     * 豆包输入法 1.5.0 这类输入法：它的输入视图是 wrap_content + gravity=bottom 挂在
+     * weight=1 的 inputArea 里，不铺满输入区域，上面那条"内容视图铺满就扣 padding"的路径
+     * 进不去；而它自留的导航栏 padding 还在往下几层的容器上（实测 keyboard_whole，padBottom=65）。
+     * 全面屏优化下导航栏那块位置已由 MIUI 底栏占据，这层 padding 就是键盘与底栏之间的空洞。
+     */
+    private fun stripRedundantNavigationPadding(inputFrame: ViewGroup, navigationInset: Int) {
+        adjustedNavPaddingViews[inputFrame]?.get()?.let { adjusted ->
+            // 已扣过就保持原状：再搜一遍会把原值还原再扣掉，形成布局抖动
+            if (adjusted.paddingBottom == 0) return
+            adjustedNavPaddingViews.remove(inputFrame)
+            restoreNavigationPaddingTo(adjusted)
+        }
+        val target = findNavigationPaddingOwner(inputFrame, navigationInset, 0) ?: return
+        originalNavPaddingBottoms.putIfAbsent(target, target.paddingBottom)
+        adjustedNavPaddingViews[inputFrame] = WeakReference(target)
+        Diag.dumpLine("navPadding: ${target.javaClass.name.substringAfterLast('.')}" +
+            "/${idName(target)} paddingBottom ${target.paddingBottom} -> " +
+            "${target.paddingBottom - navigationInset}")
+        target.setPadding(
+            target.paddingLeft,
+            target.paddingTop,
+            target.paddingRight,
+            target.paddingBottom - navigationInset
+        )
+    }
+
+    /**
+     * 在输入区域的子树里找"底部正好空出导航栏 inset"的那个容器。
+     * 要求 padding 是尾部真空（可见子内容确实止于 padding 之上），避免误伤只是恰好
+     * 带同样 padding 值的装饰视图。
+     */
+    private fun findNavigationPaddingOwner(view: View, navigationInset: Int, depth: Int): View? {
+        if (depth > NAV_PADDING_MAX_DEPTH || view !is ViewGroup) return null
+        for (i in 0 until view.childCount) {
+            val child = view.getChildAt(i)
+            if (child.visibility != View.VISIBLE || child.paddingBottom != navigationInset) continue
+            if (child !is ViewGroup || child.height <= navigationInset) continue
+            var contentBottom = 0
+            for (j in 0 until child.childCount) {
+                val grandChild = child.getChildAt(j)
+                if (grandChild.visibility == View.VISIBLE) {
+                    contentBottom = maxOf(contentBottom, grandChild.bottom)
+                }
+            }
+            if (contentBottom > child.height - child.paddingBottom + NAV_PADDING_TOLERANCE) continue
+            return child
+        }
+        for (i in 0 until view.childCount) {
+            findNavigationPaddingOwner(view.getChildAt(i), navigationInset, depth + 1)?.let { return it }
+        }
+        return null
+    }
+
+    private fun restoreNavigationPadding(inputFrame: ViewGroup) {
+        adjustedNavPaddingViews.remove(inputFrame)?.get()?.let { restoreNavigationPaddingTo(it) }
+    }
+
+    private fun restoreNavigationPaddingTo(view: View) {
+        val paddingBottom = originalNavPaddingBottoms.remove(view) ?: return
+        if (view.paddingBottom == 0) {
+            view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, paddingBottom)
         }
     }
 
